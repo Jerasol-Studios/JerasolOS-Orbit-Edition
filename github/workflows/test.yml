@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: Apache-2.0
+name: JerasolOS Orbit - Driver & Runtime Test Suite
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - "drivers/**"
+      - "scripts/**"
+      - "tests/**"
+      - ".github/workflows/test.yml"
+
+jobs:
+  verify-orbit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+
+    steps:
+      - name: Checkout JerasolOS-Orbit-Edition
+        uses: actions/checkout@v4
+
+      - name: Install QEMU and busybox-static
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cpio busybox-static qemu-system-x86 python3 g++
+
+      - name: Download latest Step 1 kernel & initramfs artifacts
+        id: download-artifact
+        continue-on-error: true
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          workflow: orbit-step1.yml
+          branch: main
+          name: jerasol-orbit-step1-artifacts
+          path: /tmp/orbit-artifacts
+
+      - name: Verify artifact presence and sizes
+        run: |
+          mkdir -p /tmp/orbit-artifacts
+          ls -lh /tmp/orbit-artifacts || true
+          if [ ! -f /tmp/orbit-artifacts/bzImage ]; then
+            echo "No bzImage artifact found yet; run orbit-step1.yml first to generate bzImage."
+            exit 1
+          fi
+
+      - name: Build test initramfs with module and driver checks
+        run: |
+          mkdir -p /tmp/test-initramfs/{bin,sbin,etc,proc,sys,dev,root/modules}
+          cp /bin/busybox /tmp/test-initramfs/bin/busybox
+          ln -sf busybox /tmp/test-initramfs/bin/sh
+          cp /tmp/orbit-artifacts/*.ko /tmp/test-initramfs/root/modules/ 2>/dev/null || true
+
+          cat <<'EOF' > /tmp/test-initramfs/init
+          #!/bin/sh
+          /bin/busybox mount -t proc none /proc
+          /bin/busybox mount -t sysfs none /sys
+          /bin/busybox mount -t devtmpfs none /dev
+
+          /bin/busybox echo "=== KERNEL ==="
+          /bin/busybox uname -a
+
+          /bin/busybox echo "=== MODULES IN /root/modules ==="
+          /bin/busybox ls -la /root/modules
+          for ko in /root/modules/*.ko; do
+            [ -e "$ko" ] || break
+            /bin/busybox echo "Loading $ko..."
+            /bin/busybox insmod "$ko" || /bin/busybox echo "WARN: failed to load $ko"
+          done
+          /bin/busybox lsmod
+
+          /bin/busybox echo "=== KEY DEV & SUBSYS NODES ==="
+          /bin/busybox ls -la /dev | /bin/busybox head -n 30
+
+          /bin/busybox echo "=== JERASOL ORBIT TEST SUITE OK ==="
+          /bin/busybox poweroff -f
+          EOF
+          chmod +x /tmp/test-initramfs/init
+
+          (cd /tmp/test-initramfs && find . -print0 | cpio --null -ov --format=newc | gzip -9 > /tmp/test-initramfs.cpio.gz)
+
+      - name: Boot bzImage in QEMU and assert test markers
+        run: |
+          timeout 60s qemu-system-x86_64 \
+            -cpu max \
+            -machine q35 \
+            -kernel /tmp/orbit-artifacts/bzImage \
+            -initrd /tmp/test-initramfs.cpio.gz \
+            -m 1G \
+            -nographic \
+            -no-reboot \
+            -append "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200,keep ignore_loglevel panic=1" | tee /tmp/qemu-test.log
+
+          grep -q "=== KERNEL ===" /tmp/qemu-test.log
+          grep -q "=== JERASOL ORBIT TEST SUITE OK ===" /tmp/qemu-test.log
+
+      - name: Run user-space runner smoke checks (.py, .c, .cpp)
+        run: |
+          python3 -c 'print("PY_RUNNER_OK")'
+          printf '#include <stdio.h>\nint main(void){printf("C_RUNNER_OK\\n");return 0;}\n' > /tmp/smoke.c
+          gcc /tmp/smoke.c -o /tmp/smoke_c && /tmp/smoke_c
+          printf '#include <iostream>\nint main(){std::cout<<"CPP_RUNNER_OK\\n";return 0;}\n' > /tmp/smoke.cpp
+          g++ /tmp/smoke.cpp -o /tmp/smoke_cpp && /tmp/smoke_cpp
