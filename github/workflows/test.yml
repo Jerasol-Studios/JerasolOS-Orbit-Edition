@@ -23,7 +23,7 @@ jobs:
       - name: Checkout JerasolOS-Orbit-Edition
         uses: actions/checkout@v4
 
-      - name: Install QEMU and busybox-static
+      - name: Install QEMU, busybox-static, and runner compilers
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -73,9 +73,6 @@ jobs:
           done
           /bin/busybox lsmod
 
-          /bin/busybox echo "=== KEY DEV & SUBSYS NODES ==="
-          /bin/busybox ls -la /dev | /bin/busybox head -n 30
-
           /bin/busybox echo "=== JERASOL ORBIT TEST SUITE OK ==="
           /bin/busybox poweroff -f
           EOF
@@ -83,8 +80,10 @@ jobs:
 
           (cd /tmp/test-initramfs && find . -print0 | cpio --null -ov --format=newc | gzip -9 > /tmp/test-initramfs.cpio.gz)
 
-      - name: Boot bzImage in QEMU and assert test markers
+      - name: Boot bzImage in QEMU and measure boot time
         run: |
+          BOOT_START=$(date +%s.%3N)
+
           timeout 60s qemu-system-x86_64 \
             -cpu max \
             -machine q35 \
@@ -95,8 +94,28 @@ jobs:
             -no-reboot \
             -append "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200,keep ignore_loglevel panic=1" | tee /tmp/qemu-test.log
 
+          BOOT_END=$(date +%s.%3N)
+          BOOT_ELAPSED=$(awk -v s="$BOOT_START" -v e="$BOOT_END" 'BEGIN { printf "%.3f", e - s }')
+          echo "BOOT_ELAPSED=${BOOT_ELAPSED}" > /tmp/boot-metrics.env
+          echo "QEMU boot elapsed: ${BOOT_ELAPSED}s"
+
           grep -q "=== KERNEL ===" /tmp/qemu-test.log
-          grep -q "=== JERASOL ORBIT TEST SUITE OK ===" /tmp/qemu-test.log
+          grep -q "=== JERASolOS Orbit 25-Driver QEMU Boot OK ===" /tmp/qemu-test.log || \
+            grep -q "=== JERASOL ORBIT TEST SUITE OK ===" /tmp/qemu-test.log
+
+          awk -v t="${BOOT_ELAPSED}" 'BEGIN { if (!(t > 0 && t < 2.0)) { print "Boot exceeded 2.0s target: " t "s"; exit 1 } }'
+
+      - name: Print copy-paste diagnostics summary
+        if: always()
+        run: |
+          [ -f /tmp/boot-metrics.env ] && . /tmp/boot-metrics.env || true
+          echo "=== ORBIT DIAGNOSIS START ==="
+          echo "HOST: $(uname -s -r -m)"
+          echo "BZIMAGE_BYTES: $(stat -c%s /tmp/orbit-artifacts/bzImage 2>/dev/null || echo missing)"
+          echo "INITRAMFS_BYTES: $(stat -c%s /tmp/test-initramfs.cpio.gz 2>/dev/null || echo missing)"
+          echo "BOOT_ELAPSED_SEC: ${BOOT_ELAPSED:-n/a}"
+          grep -E "Linux version|=== KERNEL ===|=== MODULES|=== JERASOL ORBIT TEST SUITE OK ===|panic|Oops|Call Trace|WARN:|Boot exceeded" /tmp/qemu-test.log 2>/dev/null | tail -n 30 || true
+          echo "=== ORBIT DIAGNOSIS END ==="
 
       - name: Run user-space runner smoke checks (.py, .c, .cpp)
         run: |
