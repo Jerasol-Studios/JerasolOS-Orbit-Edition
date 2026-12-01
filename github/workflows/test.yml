@@ -27,7 +27,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cpio busybox-static qemu-system-x86 python3 g++
+            cpio busybox-static qemu-system-x86 python3 gcc g++
 
       - name: Download latest Step 1 kernel & initramfs artifacts
         id: download-artifact
@@ -100,8 +100,7 @@ jobs:
           echo "QEMU boot elapsed: ${BOOT_ELAPSED}s"
 
           grep -q "=== KERNEL ===" /tmp/qemu-test.log
-          grep -q "=== JERASolOS Orbit 25-Driver QEMU Boot OK ===" /tmp/qemu-test.log || \
-            grep -q "=== JERASOL ORBIT TEST SUITE OK ===" /tmp/qemu-test.log
+          grep -q "=== JERASOL ORBIT TEST SUITE OK ===" /tmp/qemu-test.log
 
           awk -v t="${BOOT_ELAPSED}" 'BEGIN { if (!(t > 0 && t < 2.0)) { print "Boot exceeded 2.0s target: " t "s"; exit 1 } }'
 
