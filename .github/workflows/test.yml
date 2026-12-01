@@ -42,18 +42,31 @@ jobs:
       - name: Verify artifact presence and sizes
         run: |
           mkdir -p /tmp/orbit-artifacts
-          ls -lh /tmp/orbit-artifacts || true
+          find /tmp/orbit-artifacts -maxdepth 4 -ls || true
+
+          FOUND_BZIMAGE=$(find /tmp/orbit-artifacts -name "bzImage" -type f | head -n 1)
+          if [ -n "$FOUND_BZIMAGE" ] && [ "$FOUND_BZIMAGE" != "/tmp/orbit-artifacts/bzImage" ]; then
+            cp "$FOUND_BZIMAGE" /tmp/orbit-artifacts/bzImage
+          fi
+
+          FOUND_INITRAMFS=$(find /tmp/orbit-artifacts -name "orbit-initramfs.cpio.gz" -type f | head -n 1)
+          if [ -n "$FOUND_INITRAMFS" ] && [ "$FOUND_INITRAMFS" != "/tmp/orbit-artifacts/orbit-initramfs.cpio.gz" ]; then
+            cp "$FOUND_INITRAMFS" /tmp/orbit-artifacts/orbit-initramfs.cpio.gz
+          fi
+
           if [ ! -f /tmp/orbit-artifacts/bzImage ]; then
-            echo "No bzImage artifact found yet; run orbit-step1.yml first to generate bzImage."
+            echo "No bzImage artifact found in jerasol-orbit-step1-artifacts; run orbit-step1.yml first and verify bzImage is uploaded."
             exit 1
           fi
+
+          ls -lh /tmp/orbit-artifacts/bzImage
 
       - name: Build test initramfs with module and driver checks
         run: |
           mkdir -p /tmp/test-initramfs/{bin,sbin,etc,proc,sys,dev,root/modules}
           cp /bin/busybox /tmp/test-initramfs/bin/busybox
           ln -sf busybox /tmp/test-initramfs/bin/sh
-          cp /tmp/orbit-artifacts/*.ko /tmp/test-initramfs/root/modules/ 2>/dev/null || true
+          find /tmp/orbit-artifacts -name "*.ko" -type f -exec cp {} /tmp/test-initramfs/root/modules/ \; 2>/dev/null || true
 
           cat <<'EOF' > /tmp/test-initramfs/init
           #!/bin/sh
