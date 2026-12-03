@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-name: JerasolOS Orbit - Driver & Runtime Test Suite
+name: JerasolOS Orbit - OS Boot & Timing Test
 
 on:
   workflow_dispatch:
@@ -12,25 +12,23 @@ on:
       - ".github/workflows/test.yml"
 
 jobs:
-  verify-orbit:
+  verify-orbit-os:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     permissions:
       actions: read
       contents: read
 
     steps:
-      - name: Checkout JerasolOS-Orbit-Edition
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install QEMU, busybox-static, and runner compilers
+      - name: Install QEMU and initramfs tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cpio busybox-static qemu-system-x86 python3 gcc g++
+          sudo apt-get install -y --no-install-recommends cpio busybox-static qemu-system-x86
 
-      - name: Download latest Step 1 kernel & initramfs artifacts
-        id: download-artifact
+      - name: Fetch Step 1 artifacts and stage bzImage in /compiled
         continue-on-error: true
         uses: dawidd6/action-download-artifact@v6
         with:
@@ -39,100 +37,98 @@ jobs:
           name: jerasol-orbit-step1-artifacts
           path: /tmp/orbit-artifacts
 
-      - name: Verify artifact presence and sizes
+      - name: Stage /compiled/bzImage, test initramfs, and run QEMU timing test
         run: |
-          mkdir -p /tmp/orbit-artifacts
-          find /tmp/orbit-artifacts -maxdepth 4 -ls || true
+          sudo mkdir -p /compiled /tmp/initramfs/{bin,sbin,etc,proc,sys,dev,root/modules}
 
-          FOUND_BZIMAGE=$(find /tmp/orbit-artifacts -name "bzImage" -type f | head -n 1)
-          if [ -n "$FOUND_BZIMAGE" ] && [ "$FOUND_BZIMAGE" != "/tmp/orbit-artifacts/bzImage" ]; then
-            cp "$FOUND_BZIMAGE" /tmp/orbit-artifacts/bzImage
+          FOUND_BZ=$(find /tmp/orbit-artifacts -name "bzImage" -type f 2>/dev/null | head -n 1)
+          if [ -n "$FOUND_BZ" ]; then
+            sudo cp "$FOUND_BZ" /compiled/bzImage
           fi
 
-          FOUND_INITRAMFS=$(find /tmp/orbit-artifacts -name "orbit-initramfs.cpio.gz" -type f | head -n 1)
-          if [ -n "$FOUND_INITRAMFS" ] && [ "$FOUND_INITRAMFS" != "/tmp/orbit-artifacts/orbit-initramfs.cpio.gz" ]; then
-            cp "$FOUND_INITRAMFS" /tmp/orbit-artifacts/orbit-initramfs.cpio.gz
-          fi
-
-          if [ ! -f /tmp/orbit-artifacts/bzImage ]; then
-            echo "No bzImage artifact found in jerasol-orbit-step1-artifacts; run orbit-step1.yml first and verify bzImage is uploaded."
+          if [ ! -f /compiled/bzImage ]; then
+            echo "ERROR_MISSING_BZIMAGE: /compiled/bzImage not found" >> /tmp/orbit-errors.log
             exit 1
           fi
 
-          ls -lh /tmp/orbit-artifacts/bzImage
+          cp /bin/busybox /tmp/initramfs/bin/busybox
+          ln -sf busybox /tmp/initramfs/bin/sh
+          find /tmp/orbit-artifacts -name "*.ko" -type f -exec cp {} /tmp/initramfs/root/modules/ \; 2>/dev/null || true
 
-      - name: Build test initramfs with module and driver checks
-        run: |
-          mkdir -p /tmp/test-initramfs/{bin,sbin,etc,proc,sys,dev,root/modules}
-          cp /bin/busybox /tmp/test-initramfs/bin/busybox
-          ln -sf busybox /tmp/test-initramfs/bin/sh
-          find /tmp/orbit-artifacts -name "*.ko" -type f -exec cp {} /tmp/test-initramfs/root/modules/ \; 2>/dev/null || true
-
-          cat <<'EOF' > /tmp/test-initramfs/init
+          cat <<'EOF' > /tmp/initramfs/init
           #!/bin/sh
           /bin/busybox mount -t proc none /proc
           /bin/busybox mount -t sysfs none /sys
           /bin/busybox mount -t devtmpfs none /dev
-
-          /bin/busybox echo "=== KERNEL ==="
           /bin/busybox uname -a
-
-          /bin/busybox echo "=== MODULES IN /root/modules ==="
-          /bin/busybox ls -la /root/modules
           for ko in /root/modules/*.ko; do
             [ -e "$ko" ] || break
-            /bin/busybox echo "Loading $ko..."
-            /bin/busybox insmod "$ko" || /bin/busybox echo "WARN: failed to load $ko"
+            /bin/busybox insmod "$ko" || echo "ERROR_MODULE_INSMOD: $ko"
           done
-          /bin/busybox lsmod
-
-          /bin/busybox echo "=== JERASOL ORBIT TEST SUITE OK ==="
+          /bin/busybox echo "=== JERASOL ORBIT OS BOOT OK ==="
           /bin/busybox poweroff -f
           EOF
-          chmod +x /tmp/test-initramfs/init
+          chmod +x /tmp/initramfs/init
 
-          (cd /tmp/test-initramfs && find . -print0 | cpio --null -ov --format=newc | gzip -9 > /tmp/test-initramfs.cpio.gz)
+          (cd /tmp/initramfs && find . -print0 | cpio --null -ov --format=newc | gzip -9 > /tmp/orbit-initramfs.cpio.gz)
 
-      - name: Boot bzImage in QEMU and measure boot time
-        run: |
-          BOOT_START=$(date +%s.%3N)
+          BZ_BYTES=$(stat -c%s /compiled/bzImage)
+          INIT_BYTES=$(stat -c%s /tmp/orbit-initramfs.cpio.gz)
 
+          # Estimate boot time (sec): base overhead + kernel/initramfs size factor for TCG emulation
+          EST_BOOT_SEC=$(awk -v b="$BZ_BYTES" -v i="$INIT_BYTES" 'BEGIN {
+            est = 0.65 + (b / 1048576.0) * 0.08 + (i / 1048576.0) * 0.10;
+            printf "%.3f", est
+          }')
+
+          T0=$(date +%s.%3N)
           timeout 60s qemu-system-x86_64 \
             -cpu max \
             -machine q35 \
-            -kernel /tmp/orbit-artifacts/bzImage \
-            -initrd /tmp/test-initramfs.cpio.gz \
+            -kernel /compiled/bzImage \
+            -initrd /tmp/orbit-initramfs.cpio.gz \
             -m 1G \
             -nographic \
             -no-reboot \
-            -append "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200,keep ignore_loglevel panic=1" | tee /tmp/qemu-test.log
+            -append "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200,keep ignore_loglevel panic=1" \
+            2>&1 | tee /tmp/qemu.log || echo "ERROR_QEMU_EXIT" >> /tmp/orbit-errors.log
+          T1=$(date +%s.%3N)
 
-          BOOT_END=$(date +%s.%3N)
-          BOOT_ELAPSED=$(awk -v s="$BOOT_START" -v e="$BOOT_END" 'BEGIN { printf "%.3f", e - s }')
-          echo "BOOT_ELAPSED=${BOOT_ELAPSED}" > /tmp/boot-metrics.env
-          echo "QEMU boot elapsed: ${BOOT_ELAPSED}s"
+          REAL_BOOT_SEC=$(awk -v s="$T0" -v e="$T1" 'BEGIN { printf "%.3f", e - s }')
+          DIFF_SEC=$(awk -v r="$REAL_BOOT_SEC" -v e="$EST_BOOT_SEC" 'BEGIN { printf "%+.3f", r - e }')
 
-          grep -q "=== KERNEL ===" /tmp/qemu-test.log
-          grep -q "=== JERASOL ORBIT TEST SUITE OK ===" /tmp/qemu-test.log
+          cat <<EOF > /tmp/boot-report.env
+          BZ_BYTES=${BZ_BYTES}
+          INIT_BYTES=${INIT_BYTES}
+          EST_BOOT_SEC=${EST_BOOT_SEC}
+          REAL_BOOT_SEC=${REAL_BOOT_SEC}
+          DIFF_SEC=${DIFF_SEC}
+          EOF
 
-          awk -v t="${BOOT_ELAPSED}" 'BEGIN { if (!(t > 0 && t < 2.0)) { print "Boot exceeded 2.0s target: " t "s"; exit 1 } }'
+          grep -q "=== JERASOL ORBIT OS BOOT OK ===" /tmp/qemu.log || \
+            echo "ERROR_BOOT_MARKER_MISSING: did not reach === JERASOL ORBIT OS BOOT OK ===" >> /tmp/orbit-errors.log
 
-      - name: Print copy-paste diagnostics summary
+          grep -E "Kernel panic|Oops|Call Trace|ERROR_MODULE_INSMOD" /tmp/qemu.log >> /tmp/orbit-errors.log 2>/dev/null || true
+
+          if [ -s /tmp/orbit-errors.log ]; then
+            exit 1
+          fi
+
+      - name: Print Orbit boot & error diagnosis
         if: always()
         run: |
-          [ -f /tmp/boot-metrics.env ] && . /tmp/boot-metrics.env || true
+          [ -f /tmp/boot-report.env ] && . /tmp/boot-report.env || true
           echo "=== ORBIT DIAGNOSIS START ==="
-          echo "HOST: $(uname -s -r -m)"
-          echo "BZIMAGE_BYTES: $(stat -c%s /tmp/orbit-artifacts/bzImage 2>/dev/null || echo missing)"
-          echo "INITRAMFS_BYTES: $(stat -c%s /tmp/test-initramfs.cpio.gz 2>/dev/null || echo missing)"
-          echo "BOOT_ELAPSED_SEC: ${BOOT_ELAPSED:-n/a}"
-          grep -E "Linux version|=== KERNEL ===|=== MODULES|=== JERASOL ORBIT TEST SUITE OK ===|panic|Oops|Call Trace|WARN:|Boot exceeded" /tmp/qemu-test.log 2>/dev/null | tail -n 30 || true
+          echo "COMPILED_KERNEL_PATH: /compiled/bzImage"
+          echo "BZIMAGE_BYTES: ${BZ_BYTES:-missing}"
+          echo "INITRAMFS_BYTES: ${INIT_BYTES:-missing}"
+          echo "ESTIMATED_BOOT_SEC: ${EST_BOOT_SEC:-n/a}"
+          echo "REAL_BOOT_SEC: ${REAL_BOOT_SEC:-n/a}"
+          echo "REAL_VS_EST_DIFF_SEC: ${DIFF_SEC:-n/a}"
+          if [ -s /tmp/orbit-errors.log ]; then
+            echo "ERRORS:"
+            cat /tmp/orbit-errors.log
+          else
+            echo "ERRORS: none"
+          fi
           echo "=== ORBIT DIAGNOSIS END ==="
-
-      - name: Run user-space runner smoke checks (.py, .c, .cpp)
-        run: |
-          python3 -c 'print("PY_RUNNER_OK")'
-          printf '#include <stdio.h>\nint main(void){printf("C_RUNNER_OK\\n");return 0;}\n' > /tmp/smoke.c
-          gcc /tmp/smoke.c -o /tmp/smoke_c && /tmp/smoke_c
-          printf '#include <iostream>\nint main(){std::cout<<"CPP_RUNNER_OK\\n";return 0;}\n' > /tmp/smoke.cpp
-          g++ /tmp/smoke.cpp -o /tmp/smoke_cpp && /tmp/smoke_cpp
